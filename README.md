@@ -11,20 +11,21 @@
 | `nkbg-download-skill` | 基层单位 | 基本信息录入、单位内部控制情况 |
 | `hznkbg-download-skill` | 汇总部门 | 基本信息录入、部门内部控制情况 |
 | `nkpj-download-skill` | 基层单位 | 基本信息、评价指标打分、补充说明 |
+| `hznkpj-download-skill` | 汇总部门 | 基本信息、评价指标打分 |
 
-编报技能支持逐单位归档、逐题附件链接、当前模型优先 OCR、本地 OCR 补读、印章识读和离线 HTML 生成。单位评价技能采集基本信息、评价指标打分和补充说明；评价指标页的附件逐题读取并本地识读，不从查询结果批量下载报告或附件。
+编报技能支持逐单位归档、逐题附件链接、当前模型优先 OCR、本地 OCR 补读、印章识读和离线 HTML 生成。两套评价技能均采集基本信息和评价指标打分，基层评价另采集补充说明。评价指标页的附件逐题读取并本地识读，不从查询结果批量下载报告或附件。
 
 ## 从公开仓库安装
 
 安装时可直接从 GitHub 下载，无需 GitHub 账号、登录或令牌。在 Codex 中可以直接输入以下指令。
 
-> 从 GitHub 仓库 cgicsj/neikong 的 main 分支安装 nkbg-download-skill、hznkbg-download-skill 和 nkpj-download-skill。
+> 从 GitHub 仓库 cgicsj/neikong 的 main 分支安装 nkbg-download-skill、hznkbg-download-skill、nkpj-download-skill 和 hznkpj-download-skill。
 
 也可以用 Python 3 运行 Codex 技能安装器，以下为 Windows PowerShell 示例。
 
 ```powershell
 $installer = "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py"
-python -X utf8 $installer --repo cgicsj/neikong --ref main --method download --path nkbg-download-skill hznkbg-download-skill nkpj-download-skill
+python -X utf8 $installer --repo cgicsj/neikong --ref main --method download --path nkbg-download-skill hznkbg-download-skill nkpj-download-skill hznkpj-download-skill
 ```
 
 只安装一个技能时，在 `--path` 后保留相应的目录名。安装器会保留已有的同名技能。安装成功后，在 Codex 中开启新会话即可调用。
@@ -51,8 +52,9 @@ python -X utf8 $installer --repo cgicsj/neikong --ref main --method download --p
 - 基层单位用 `$nkbg-download-skill 下载当前年度前 5 家基层单位的内控编报`
 - 汇总部门用 `$hznkbg-download-skill 下载当前年度前 5 家汇总部门的内控编报`
 - 基层单位评价用 `$nkpj-download-skill 下载当前年度基层单位内控评价的基本信息、评价指标打分和补充说明`
+- 汇总部门评价用 `$hznkpj-download-skill 下载当前年度汇总部门内控评价的基本信息和评价指标打分`
 
-每个单位单独归档，打开批次目录中的 `index.html` 可浏览单位列表并进入单位明细。基层评价页面仅含基本信息、评价指标打分和补充说明；其余编报技能展示相应填报内容、附件原件、附件全文和盖章情况。
+每个单位单独归档，打开批次目录中的 `index.html` 可浏览单位列表并进入单位明细。评价和编报明细按对应页签展示字段、附件原件、附件全文和盖章情况。
 
 下载后会独立复核网页，并核对归档字段、附件原件和离线 HTML。校验脚本直接保存每个单位的 `verification.json`，总目录列出校验结果。旧归档如缺少校验证据，需回源补齐。确认的网页与附件内容差异按原样保留，列为审核提示。
 
@@ -68,7 +70,11 @@ neikong/
 │   ├── SKILL.md
 │   ├── references/
 │   └── scripts/
-└── nkpj-download-skill/
+├── nkpj-download-skill/
+│   ├── SKILL.md
+│   ├── references/
+│   └── scripts/
+└── hznkpj-download-skill/
     ├── SKILL.md
     ├── references/
     └── scripts/
@@ -87,6 +93,9 @@ python -X utf8 "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\qui
 
 python -X utf8 "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" `
   .\nkpj-download-skill
+
+python -X utf8 "$env:USERPROFILE\.codex\skills\.system\skill-creator\scripts\quick_validate.py" `
+  .\hznkpj-download-skill
 ```
 
-三个技能均应返回 `Skill is valid!`。
+四个技能均应返回 `Skill is valid!`。
