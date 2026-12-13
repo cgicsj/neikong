@@ -1,16 +1,19 @@
-"""Collect visible evaluation details through an existing BrowserSkill session."""
+"""Collect visible records using a BrowserSkill session. No HTML is written."""
 
 import argparse
 from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import time
 
-from build_archive import build_batch, complete_indicators, final_score, indicator_field, load, load_manifest, write_json
+from attachment import archive_download, files_in, reusable_file
+from config import ENTITY, REPORT, SUMMARY, TABS
+from manifest import load_manifest, matches, reusable, validate, year
+from storage import load, write_json
+if not REPORT:
+    from domain import complete_indicators, final_score, indicator_field
 
 
 class Browser:
@@ -68,87 +71,6 @@ class Browser:
         raise RuntimeError("等待页面数据超时，已保留本地采集进度")
 
 
-def files_in(folder):
-    result = {}
-    for file in folder.iterdir():
-        if file.is_file():
-            info = file.stat()
-            if info.st_size and file.suffix.lower() != ".crdownload":
-                result[file] = (info.st_size, info.st_mtime_ns)
-    return result
-
-
-def download_name(path):
-    # Chrome inserts a counter just before the original extension.
-    return re.sub(r" \(\d+\)$", "", path.stem) + path.suffix
-
-
-def digest(path):
-    checksum = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            checksum.update(block)
-    return checksum.hexdigest()
-
-
-def archive_download(item, destination, downloads, before, index):
-    clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", item["name"]).rstrip(" .")
-    expected_names = {item["name"], clean_name}
-    previous = None
-    for _ in range(60):
-        current = files_in(downloads)
-        exact = []
-        renamed = []
-        for path, signature in current.items():
-            if before.get(path) == signature:
-                continue
-            if path.name in expected_names:
-                exact.append(path)
-            elif download_name(path) in expected_names:
-                renamed.append(path)
-        candidates = exact + renamed
-        if len(candidates) > 1:
-            raise RuntimeError("发现多个同名下载，无法确认唯一原件")
-        if len(candidates) == 1:
-            source = candidates[0]
-            match = (source, current[source])
-            if previous == match and not any(downloads.glob("*.crdownload")):
-                break
-            previous = match
-        else:
-            previous = None
-        time.sleep(0.5)
-    else:
-        raise RuntimeError("未确认本次单件下载，须核对浏览器下载记录")
-    attachment_dir = destination / "attachments"
-    attachment_dir.mkdir(exist_ok=True)
-    filename = Path(clean_name)
-    checksum = digest(source)
-    target = attachment_dir / f"{index:03d}-{filename.stem[:95]}-{checksum[:12]}{filename.suffix}"
-    if not target.exists():
-        temporary = target.with_suffix(".tmp")
-        try:
-            shutil.copyfile(source, temporary)
-            if digest(temporary) != checksum:
-                raise RuntimeError("附件复制后哈希不一致")
-            temporary.replace(target)
-        finally:
-            temporary.unlink(missing_ok=True)
-    if digest(target) != checksum:
-        raise RuntimeError("本地已有附件与本次下载哈希不一致")
-    item.update(path=target.relative_to(destination).as_posix(), sha256=checksum,
-                size=target.stat().st_size, status="原件已归档，格式与全文待识读")
-
-
-def reusable_file(folder, item):
-    path = item.get("path")
-    if not path or not item.get("sha256"):
-        return False
-    original = (folder / path).resolve()
-    return (original.is_relative_to((folder / "attachments").resolve()) and original.is_file()
-            and original.stat().st_size > 0 and digest(original) == item["sha256"].lower())
-
-
 def complete_project(item, folder):
     if not item["fields"] or final_score(item) == "—":
         return False
@@ -166,206 +88,363 @@ def complete_project(item, folder):
     return True
 
 
+def ready(record, folder):
+    if record.get("issues"):
+        return False
+    if REPORT:
+        sections = record.get("sections", [])
+        return ([tab.get("title") for tab in sections] == TABS
+                and all(tab.get("status") == "已采集" and tab["fields"] for tab in sections)
+                and all(reusable_file(folder, a) for tab in sections
+                        for field in tab["fields"] for a in field.get("attachments", [])))
+    return (record.get("basic") and complete_indicators(record)
+            and (SUMMARY or (record.get("supplementary") or {}).get("confirmed") is True)
+            and all(complete_project(item, folder) for item in record["items"]))
+
+
+def wait_attachment(step, page, previous=None, closing=False):
+    deadline = time.monotonic() + 45
+    stable = None
+    stable_since = None
+    while time.monotonic() < deadline:
+        state = step("read").get("attachment_state")
+        if closing and state is None:
+            return None
+        if not closing and state:
+            if not state["containsEvidence"]:
+                raise ValueError("弹窗材料标题与当前题目不一致")
+            entries = state["entries"]
+            empty = state["empty"] and page == 1 and not entries
+            if state["page"] == page and not state["busy"] and (empty or entries and all(a["name"] for a in entries)):
+                signature = ([(entry["name"], entry["metadata"]) for entry in entries], empty)
+                now = time.monotonic()
+                if signature != previous:
+                    if signature != stable:
+                        stable, stable_since = signature, now
+                    elif now - stable_since >= (8 if empty else 0.6):
+                        return state, signature
+                    time.sleep(0.25)
+                    continue
+        stable = None
+        time.sleep(0.25)
+    raise ValueError("附件弹窗未关闭" if closing else f"附件清单第 {page} 页加载未确认")
+
+
+def collect_files(stage, item, prior_fields, folder, downloads, verify, record, checkpoint, file_offset):
+    upload_index = -1
+    for field_index, field in enumerate(item["fields"]):
+        if field.get("kind") != "attachment":
+            continue
+        upload_index += 1
+        expected_names = field.pop("expected_names", [])
+        prior_files = []
+        for fields in prior_fields:
+            if field_index < len(fields):
+                previous = fields[field_index]
+                if (previous.get("evidence") == field.get("evidence")
+                        and previous.get("path") == field.get("path")
+                        and previous.get("label") == field.get("label")):
+                    prior_files.append(previous.get("attachments", []))
+
+        def step(action, **params):
+            result = stage("attachment", attachment={
+                "action": action, "field": upload_index, "project": item["title"],
+                "evidence": field["evidence"], **params,
+            })
+            if result["issues"] and not result.get("download_requested"):
+                raise ValueError(f"{item['title']} / {field['evidence']}：" + "；".join(result["issues"]))
+            return result
+
+        if REPORT and field.get("direct"):
+            for index, entry in enumerate(field["attachments"]):
+                file_offset += 1
+                if verify:
+                    continue
+                prior = next((files[index] for files in prior_files if index < len(files)
+                              and all(files[index].get(k) == entry[k] for k in ("name", "metadata", "page"))
+                              and reusable_file(folder, files[index])), None)
+                if prior:
+                    field["attachments"][index] = {**prior, **entry}
+                    continue
+                before = files_in(downloads)
+                if not step("cover", index=index, entry=entry).get("download_requested"):
+                    raise RuntimeError("签章下载状态待确认")
+                archive_download(entry, folder, downloads, before, file_offset)
+                entry["download_status"] = "已下载"
+                checkpoint()
+            continue
+        step("open")
+        page = 1
+        previous_page = None
+        while True:
+            view, signature = wait_attachment(step, page, previous_page)
+            for index, entry in enumerate(view["entries"]):
+                entry_offset = len(field["attachments"])
+                field["attachments"].append(entry)
+                file_offset += 1
+                if verify:
+                    continue
+                reusable = next((files[entry_offset] for files in prior_files
+                                 if entry.get("metadata") and entry_offset < len(files)
+                                 and all(files[entry_offset].get(key) == entry[key]
+                                         for key in ("name", "page", "metadata"))
+                                 and reusable_file(folder, files[entry_offset])), None)
+                if reusable:
+                    field["attachments"][-1] = {**reusable, **entry}
+                    continue
+                before = files_in(downloads)
+                requested = step("download", page=page, index=index, entry=entry)
+                if requested.get("download_requested") is not True:
+                    raise RuntimeError("未确认单件下载操作")
+                try:
+                    archive_download(entry, folder, downloads, before, file_offset)
+                except RuntimeError as error:
+                    raise RuntimeError(f"{item['title']} / {field['evidence']} / {entry['name']}：{error}") from error
+                if REPORT:
+                    entry["download_status"] = "已下载"
+                checkpoint()
+                if requested["issues"]:
+                    raise ValueError("原件已下载，但页面状态待核实：" + "；".join(requested["issues"]))
+            if not view["next"]:
+                break
+            step("next", page=page)
+            previous_page = signature
+            page += 1
+        actual_names = [entry["name"] for entry in field["attachments"]]
+        if expected_names and sorted(expected_names) != sorted(actual_names):
+            record["issues"].append(f"{item['title']} / {field['evidence']}：题面附件列表与弹窗不一致")
+        field["list_confirmed"] = True
+        if not step("close").get("dialog_closed"):
+            wait_attachment(step, page, closing=True)
+        checkpoint()
+    return file_offset
+
+
+def read_report_tab(stage, tab):
+    # Hidden Chromium tabs can throttle in-page timers to one tick per minute.
+    # Poll from the driver and never repeat the navigation click.
+    deadline = time.monotonic() + 155
+    first = True
+    last = None
+    since = None
+    while time.monotonic() < deadline:
+        part = stage("tab", tab=tab, switchTab=first)
+        first = False
+        if part["issues"]:
+            return part
+        fields = part.get("fields")
+        now = time.monotonic()
+        if fields and fields == last:
+            empty = any(f.get("direct") and not f["attachments"] for f in fields)
+            if now - since >= (65 if empty else 0.6):
+                return part
+        else:
+            since = now
+            last = fields
+        time.sleep(1 if not fields else 0.7)
+    raise ValueError(f"{tab} 尚未稳定，{part.get('pending', '请核对签章及字段')}")
+
+
+def projects(stage, record, browser, row):
+    if REPORT:
+        for tab in TABS:
+            part = read_report_tab(stage, tab)
+            if part["issues"] or not part.get("fields"):
+                raise ValueError(f"{tab} 采集不完整：" + "；".join(part["issues"]))
+            section = {"title": tab, "status": "采集中", "fields": part["fields"]}
+            record["sections"].append(section)
+            yield section
+            section["status"] = "已采集"
+        return
+
+    browser.wait_for(".ivu-collapse-item table input", row["name"], "value")
+    basic = stage("basic")
+    if basic["issues"] or not basic["basic"]:
+        raise ValueError("基本信息未确认：" + "；".join(basic["issues"]))
+    record["basic"] = basic["basic"]
+    scores = stage("scores")
+    if scores["issues"]:
+        raise ValueError(scores["issues"][0])
+    browser.wait_for(".titleSection", "评价指标打分")
+    browser.wait_for(".tiWrap .pc-container.showTopic")
+    while True:
+        offset = len(record["items"])
+        part = stage("items", offset=offset)
+        if not part["items"]:
+            raise ValueError("未读到评价项目：" + "；".join(part["issues"]))
+        for key in ("expected_items", "score_summary", "indicator_plan"):
+            if offset == 0:
+                record[key] = part[key]
+            elif part[key] != record[key]:
+                raise ValueError("同一单位的指标目录或汇总得分发生变化")
+        record["issues"].extend(part["issues"])
+        item = part["items"][0]
+        record["items"].append(item)
+        yield item
+        if len(record["items"]) >= record["expected_items"]:
+            break
+    if not complete_indicators(record):
+        raise ValueError("评价项目与系统目录不一致")
+    if not SUMMARY:
+        extra = stage("supplementary")
+        record["supplementary"] = extra.get("supplementary")
+        record["issues"].extend(extra["issues"])
+        if not (record["supplementary"] or {}).get("confirmed"):
+            raise ValueError("补充说明未确认采集")
+
+
+PREFIX = "report" if REPORT else "evaluation"
+
+
+def script(name):
+    return Path(__file__).with_name(f"{PREFIX}_{name}.js").read_text(encoding="utf-8")
+
+
 def run(batch, session, downloads, limit=None, verify=False, unit=None):
     manifest = load_manifest(batch)
+    task = manifest["task"]
     browser = Browser(session)
-    script = Path(__file__).with_name("evaluation_detail.js").read_text(encoding="utf-8")
+    detail = script("detail")
     rows = [row for row in manifest["rows"] if row["eligible"] and row["has_detail"]
             and (unit is None or row["code"] == unit)]
-    if unit is not None and not rows:
-        raise ValueError("指定单位不在本次可采集名录内")
+    if not rows:
+        raise ValueError("本次名录无匹配的可采集单位")
+    failed = False
     attempted = 0
     for row in rows:
+        if limit is not None and attempted >= limit:
+            break
         code = row["code"]
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", code):
-            raise ValueError("单位代码不适合作为本地目录名")
         folder = batch / code
         output = folder / "record.json"
         old = load(output) if output.exists() else {}
-        same_version = bool(old and old.get("unit_code") == code and old.get("unit_name") == row["name"]
-                            and row["report_version"] and old.get("report_version") == row["report_version"])
-        structure_ready = (same_version and old.get("basic") and complete_indicators(old)
-                           and (old.get("supplementary") or {}).get("confirmed") is True)
-        if verify and not structure_ready:
-            print(f"{code}：请先采齐同一上报版本的三部分，再独立复读", flush=True)
+        if output.exists() and not matches(old, row, task):
+            print(f"{code}：已有记录身份或版本不匹配，请使用新批次目录")
+            failed = True
             continue
-        if not verify and structure_ready and all(complete_project(item, folder) for item in old["items"]):
+        if verify and (not old or not ready(old, folder)):
+            print(f"{code}：请先采齐同一版本的页签及原件")
+            failed = True
             continue
-        if limit is not None and attempted >= limit:
-            break
+        progress = folder / "latest-attempt.json"
+        latest = load(progress) if progress.exists() and not verify else {}
+        current = not latest or (not latest.get("issues") and latest.get("captured_at") == old.get("captured_at"))
+        if not verify and current and reusable(old, row, task) and ready(old, folder):
+            continue
         attempted += 1
-        folder.mkdir(exist_ok=True)
         target = folder / "source" / "portal-check.json" if verify else output
-        target.parent.mkdir(exist_ok=True)
         progress = target.with_name("latest-attempt.json")
-        previous_attempt = load(progress) if not verify and progress.exists() else {}
-        if (previous_attempt and (
-                previous_attempt.get("unit_code") != code
-                or previous_attempt.get("unit_name") != row["name"]
-                or not row["report_version"]
-                or previous_attempt.get("report_version") != row["report_version"])):
-            previous_attempt = {}
-        attempt_file = target.with_name("portal-attempt.json")
+        priors = []
+        if not verify:
+            # Retain the last usable checkpoint if a later attempt stops on an earlier tab.
+            resume_file = progress.with_name("resume-files.json")
+            previous = load(resume_file) if resume_file.exists() else {}
+            for doc in [latest, previous, old]:
+                if reusable(doc, row, task):
+                    priors.append(doc)
+            if priors:
+                def saved_count(doc):
+                    return sum(bool(a.get("path")) for item in doc.get("sections" if REPORT else "items", [])
+                               for field in item.get("fields", []) for a in field.get("attachments", []))
+                best = max(priors, key=saved_count)
+                if best is latest and saved_count(best) > saved_count(previous):
+                    write_json(resume_file, best)
         started = datetime.now(timezone.utc).isoformat()
+        attempt_file = target.with_name("portal-attempt.json")
         if verify:
             write_json(attempt_file, {"started_at": started, "status": "started"})
+        record = dict(task=task, unit_type=ENTITY, unit_code=code, unit_name=row["name"],
+                      report_version=row["report_version"], issues=[], captured_at=started)
+        if REPORT:
+            record.update(entity_type=ENTITY, year=year(task), sections=[])
+            if verify:
+                record["rechecked_at"] = started
+        else:
+            record["items"] = []
 
         def stage(name, selector=".content_top", **options):
-            args = json.dumps({"row": row, "task": manifest["task"], "stage": name, **options})
-            return browser.evaluate(f"({script})({args})", selector)
-
-        record = None
-        opened = False
-        uncertain = False
+            args = json.dumps({"row": row, "task": task, "stage": name, **options}, ensure_ascii=False)
+            return browser.evaluate(f"({detail})({args})", selector)
 
         def checkpoint():
             write_json(progress, record)
-            if not verify and (not same_version or not old or
-                               len(record["items"]) > len(old.get("items", [])) or
-                               (record.get("supplementary") or {}).get("confirmed")):
-                write_json(output, record)
 
+        opened = uncertain = False
         try:
             result = stage("open", "form.ivu-form")
             if result["issues"]:
                 raise ValueError(result["issues"][0])
             opened = True
             browser.wait_for(".content_top", row["name"])
-            browser.wait_for(".ivu-collapse-item table input", row["name"], "value")
-            record = stage("basic")
-            record["captured_at"] = started
-            if record["issues"] or not record["basic"]:
-                raise ValueError("基本信息未确认：" + "；".join(record["issues"]))
-            scores = stage("scores")
-            if scores["issues"]:
-                raise ValueError(scores["issues"][0])
-            browser.wait_for(".titleSection", "评价指标打分")
-            browser.wait_for(".tiWrap .pc-container.showTopic")
-            file_offset = 0
             offset = 0
-            while True:
-                part = stage("items", offset=offset)
-                if not part["items"]:
-                    raise ValueError("未读到评价项目：" + "；".join(part["issues"]))
-                if offset == 0:
-                    for key in ("expected_items", "score_summary", "indicator_plan"):
-                        record[key] = part[key]
-                if part["indicator_plan"] != record["indicator_plan"]:
-                    raise ValueError("同一单位的系统指标目录发生变化")
-                item = part["items"][0]
-                record["items"].append(item)
-                record["issues"].extend(part["issues"])
+            for i, item in enumerate(projects(stage, record, browser, row)):
                 prior_fields = []
-                for prior in (old if same_version and not verify else {}, previous_attempt):
-                    prior_items = prior.get("items", [])
-                    if prior.get("indicator_plan") == part["indicator_plan"] and offset < len(prior_items):
-                        prior_item = prior_items[offset]
-                        if prior_item.get("title") == item["title"]:
-                            prior_fields.append(prior_item["fields"])
-                upload_index = -1
-                for field_index, field in enumerate(item["fields"]):
-                    if field.get("kind") != "attachment":
-                        continue
-                    upload_index += 1
-                    matching = []
-                    for fields in prior_fields:
-                        if field_index >= len(fields):
-                            continue
-                        previous = fields[field_index]
-                        old_files = previous.get("attachments", [])
-                        if (field["list_confirmed"] and previous.get("list_confirmed") is True
-                                and [a["name"] for a in old_files] == [a["name"] for a in field["attachments"]]
-                                and all(fields[i].get("label") == item["fields"][i].get("label")
-                                        for i in range(field_index + 1))):
-                            matching.append(old_files)
-                    for index, entry in enumerate(field["attachments"]):
-                        file_offset += 1
-                        if verify:
-                            continue
-                        candidates = [files[index] for files in matching if reusable_file(folder, files[index])]
-                        reuse = next((attachment for attachment in candidates
-                                      if entry["metadata"] and attachment.get("metadata") == entry["metadata"]), None)
-                        if reuse:
-                            field["attachments"][index] = {**reuse, **entry}
-                            continue
-                        before = files_in(downloads)
-                        requested = stage("items", offset=offset, file={"field": upload_index, "index": index, "entry": entry})
-                        if not requested.get("download_requested"):
-                            raise RuntimeError("未确认单件下载操作：" + "；".join(requested["issues"]))
-                        archive_download(entry, folder, downloads, before, file_offset)
-                        reuse = next((attachment for attachment in candidates
-                                      if attachment["sha256"].lower() == entry["sha256"]), None)
-                        if reuse:
-                            new_path = entry.get("path")
-                            if new_path and new_path != reuse.get("path"):
-                                (folder / new_path).unlink(missing_ok=True)
-                            field["attachments"][index] = {**entry, **reuse, "metadata": entry["metadata"],
-                                                           "page": entry["page"], "size": entry["size"]}
-                        checkpoint()
+                for prior in priors:
+                    groups = prior.get("sections" if REPORT else "items", [])
+                    if (prior.get("indicator_plan") == record.get("indicator_plan") and i < len(groups)
+                            and groups[i]["title"] == item["title"]):
+                        prior_fields.append(groups[i]["fields"])
+                offset = collect_files(stage, item, prior_fields, folder, downloads, verify,
+                                       record, checkpoint, offset)
                 checkpoint()
-                offset += 1
-                if offset >= record["expected_items"]:
-                    break
-            if not complete_indicators(record):
-                raise ValueError("评价项目与系统目录不一致")
-            extra = stage("supplementary")
-            record["supplementary"] = extra.get("supplementary")
-            record["issues"].extend(extra["issues"])
-            if not (record["supplementary"] or {}).get("confirmed"):
-                raise ValueError("补充说明未确认采集")
-            if verify and (record["issues"] or any(
-                    field.get("kind") == "attachment" and field.get("list_confirmed") is not True
-                    for item in record["items"] for field in item["fields"])):
-                raise ValueError("独立网页复核存在缺项")
+            if not REPORT and not verify and not ready(record, folder):
+                raise ValueError("评价题型、得分或附件存在缺项，请核对原始页面")
+            if record["issues"]:
+                raise ValueError("本次读取存在缺项")
             checkpoint()
+            write_json(target, record)
+            if not verify:
+                resume_file.unlink(missing_ok=True)
             if verify:
-                write_json(target, record)
                 write_json(attempt_file, {"started_at": started, "status": "completed"})
-        except (RuntimeError, subprocess.TimeoutExpired, OSError) as error:
-            uncertain = True
-            print(f"{code}：浏览器或下载状态待核实。{error}", flush=True)
-            if record is not None:
-                record["issues"].append(str(error))
-                checkpoint()
-        except ValueError as error:
-            print(f"{code}：本单位采集待复核。{error}", flush=True)
-            if record is not None:
-                record["issues"].append(str(error))
-                checkpoint()
+            print(f"{code}：已保存 {target.name}", flush=True)
+        except (ValueError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired, OSError) as error:
+            failed = True
+            uncertain = isinstance(error, (RuntimeError, subprocess.TimeoutExpired, OSError))
+            record["issues"].append(str(error))
+            checkpoint()
+            print(f"{code}：待复核，{error}", flush=True)
         finally:
             if opened and not uncertain:
                 try:
-                    closed = stage("close", "body")
-                    uncertain = bool(closed["issues"])
-                except (RuntimeError, subprocess.TimeoutExpired) as error:
-                    print(f"{code}：关闭明细失败。{error}", flush=True)
+                    uncertain = bool(stage("close", "body")["issues"])
+                except (RuntimeError, subprocess.TimeoutExpired, OSError):
                     uncertain = True
         if uncertain:
-            break
-    print(datetime.now(timezone.utc).isoformat(), build_batch(batch), flush=True)
+            print("浏览器状态待核实，已停止本次采集")
+            return 1
+    return int(failed)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("batch", type=Path)
     parser.add_argument("--session", required=True)
     parser.add_argument("--downloads", type=Path)
     parser.add_argument("--limit", type=int)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--list", action="store_true", help="save the current unit evaluation roster")
+    mode.add_argument("--list", action="store_true")
     mode.add_argument("--verify", action="store_true")
-    parser.add_argument("--unit", help="only process the listed unit code")
+    parser.add_argument("--unit")
     args = parser.parse_args()
     if args.list:
-        script = Path(__file__).with_name("evaluation_list.js").read_text(encoding="utf-8")
-        manifest = Browser(args.session).evaluate(f"({script})()")
-        source = args.batch / "source"
-        source.mkdir(parents=True, exist_ok=True)
-        write_json(source / "名录.json", manifest)
-        print(f"名录共 {manifest['total']} 家基层单位", flush=True)
-        raise SystemExit(0)
-    if not args.verify and args.downloads is None:
-        parser.error("下载时需要 --downloads")
-    if args.downloads is not None and not args.downloads.is_dir():
-        parser.error("--downloads 必须是浏览器实际使用且已存在的目录")
-    run(args.batch.resolve(), args.session, args.downloads, args.limit, args.verify, args.unit)
+        manifest = validate(Browser(args.session).evaluate(f"({script('list')})()"))
+        path = args.batch / "source" / "名录.json"
+        if path.exists() and validate(load(path)) != manifest:
+            raise ValueError("已有名录与本次查询结果不同，请使用新批次目录")
+        write_json(path, manifest)
+        print(f"名录共 {manifest['total']} 家{ENTITY}", flush=True)
+        return 0
+    if not args.verify and (not args.downloads or not args.downloads.is_dir()):
+        parser.error("采集需要 --downloads 指向实际下载目录")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit 必须为正数")
+    return run(args.batch.resolve(), args.session, args.downloads, args.limit, args.verify, args.unit)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"采集未完成：{error}")
+        raise SystemExit(1)

@@ -24,3 +24,5 @@ python -X utf8 scripts/build_archive.py "批次目录"
 ```
 
 独立复核数据保存为单位目录下 `source/portal-check.json`，记录复核开始时间和同范围中可见的网页内容。 `source/portal-attempt.json` 标明最近一次尝试是否完成。 `verification.json` 的 `generated_at` 表示本地记录生成时间。生成器比对归档记录与复核记录，并核对附件路径、哈希和 OCR 覆盖；差异保存在本地 `verification.json`。
+
+独立复读必须有相同的任务、主体类型和上报版本。复验旧档用[单位或批次核验命令](workflow.md)，不先覆盖原页面。缺少原始任务或版本的旧档需要回源确认。

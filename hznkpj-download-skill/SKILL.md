@@ -12,6 +12,10 @@ description: 从已登录的财政部统一报表系统「单位评价复核」�
 - **系统登录**：用户先在浏览器中登录财政部统一报表系统，确认具备「单位评价复核」查看权限。
 - **运行环境**：可读写本地目录、Python 3.9+ 及附件阅读/OCR 工具；使用随附自动采集脚本时需安装 BrowserSkill CLI（`bsk`）并能读取浏览器实际下载目录。
 
+## 执行方式
+
+先读[采集、归档和独立核验](references/workflow.md)，按任务选择在线采集或离线复验。四个阶段分开运行。自动化入口为 `scripts/collect_browser.py`，页面生成用 `scripts/build_archive.py`，单位与批次分别用 `scripts/verify_unit.py` 和 `scripts/verify_batch.py`。保留原始归档差异。所有材料仅在用户指定的本地目录处理。
+
 ## 查询与采集
 
 1. 进入「单位评价复核」，确认年度与组织范围，筛选「单位类型 → 汇总部门」并点「查询」。逐页登记名录（支持 `scripts/collect_browser.py --list`）；操作列含「更多」表示该部门开展评价。

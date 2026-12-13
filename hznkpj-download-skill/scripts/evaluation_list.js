@@ -1,11 +1,13 @@
 async () => {
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const clean = node => node?.textContent.trim() ?? "";
+  const entity = "汇总部门";
+  const report = false;
   const form = document.querySelector("form.ivu-form");
   const task = [...(form?.querySelectorAll("input") ?? [])].map(input => input.value)
-    .find(value => /年度.*评价/.test(value));
-  if (!task || ![...form.querySelectorAll(".ivu-tag-text")].some(tag => clean(tag) === "汇总部门")) {
-    throw Error("请先在单位评价复核查询汇总部门，并确认评价年度");
+    .find(value => (report ? /年度.*报告/ : /年度.*评价/).test(value));
+  if (!task || ![...form.querySelectorAll(".ivu-tag-text")].some(tag => clean(tag) === entity)) {
+    throw Error("请先核对查询任务、年度和单位类型");
   }
   const pager = document.querySelector(".ivu-page");
   const number = node => Number(clean(node).match(/\d+/)?.[0]);
@@ -18,6 +20,11 @@ async () => {
   const headers = [...document.querySelectorAll(".vxe-table--header-wrapper .vxe-header--row")];
   const candidates = headers.map(header => {
     const columns = [...header.cells].map(clean);
+    if (report) {
+      for (const [index, name] of columns.entries()) {
+        if (["报送时间", "上报时间", "报送日期"].includes(name)) columns[index] = "上报日期";
+      }
+    }
     while (columns.at(-1) === "") columns.pop();
     return columns;
   });
@@ -31,13 +38,13 @@ async () => {
   if (!mainRows().length && unique.length > 1) {
     unique = unique.filter(columns => columns.slice(0, 4).join("|") !== "|序号||序号");
   }
-  if (unique.length !== 1) throw Error("无法将单位评价列头与正文对齐");
+  if (unique.length !== 1) throw Error("无法将名录列头与正文对齐");
   const [columns] = unique;
   const codeIndex = columns.indexOf("单位代码");
   const nameIndex = columns.indexOf("单位名称");
   const typeIndex = columns.indexOf("单位类型");
   const actionIndex = columns.indexOf("操作");
-  const matchesType = row => /^(汇总|汇总部门)$/.test(clean(row.cells[typeIndex]));
+  const matchesType = row => [entity, entity.slice(0, 2)].includes(clean(row.cells[typeIndex]));
   const ready = async (page, previous, expectedTotal) => {
     let stable = null;
     for (let retry = 0; retry < 70; retry++) {
@@ -53,7 +60,7 @@ async () => {
       stable = key;
       await pause(200);
     }
-    throw Error(`第 ${page} 页未确认汇总部门筛选结果或预期行数`);
+    throw Error(`第 ${page} 页未确认单位类型筛选结果或预期行数`);
   };
   let previous;
   if (mainRows().some(row => !matchesType(row))) {
@@ -85,7 +92,7 @@ async () => {
       const values = cells.map(clean);
       values[actionIndex] = actions.join("／");
       rows.push({page, code, name: clean(cells[nameIndex]), cells: values,
-        eligible: actions.includes("更多"), has_detail: actions.includes("查看明细")});
+        eligible: report || actions.includes("更多"), has_detail: actions.includes("查看明细")});
     }
     if (page === pages) break;
     const next = pager.querySelector(".ivu-page-next:not(.ivu-page-disabled)");
@@ -97,5 +104,5 @@ async () => {
   if (rows.length !== total || new Set(rows.map(row => row.code)).size !== total) {
     throw Error("逐页名录有缺失或重复");
   }
-  return {task, unit_type: "汇总部门", total, page_size: pageSize(), columns, rows};
+  return {task, unit_type: entity, total, page_size: pageSize(), columns, rows};
 }

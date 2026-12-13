@@ -2,7 +2,7 @@
 
 import argparse
 from html import escape
-import json
+from storage import load, write_text
 from pathlib import Path, PurePosixPath
 import re
 import unicodedata
@@ -80,7 +80,7 @@ def original_link(directory, raw_path):
         raise ValueError(f"附件须在 attachments/ 目录内：{raw_path}")
     attachments_root = (directory / "attachments").resolve()
     original = directory.joinpath(*path.parts).resolve()
-    if (not original.is_relative_to(attachments_root)
+    if (not original.is_relative_to(directory.resolve()) or not original.is_relative_to(attachments_root)
             or not original.is_file() or original.stat().st_size == 0):
         raise ValueError(f"附件不存在、为空或超出归档目录：{raw_path}")
     return quote(path.as_posix(), safe="/")
@@ -107,7 +107,7 @@ def compare_seal(seal, unit_name):
 
 
 def render_seal_summary(item, unit_name):
-    status = item["seal_status"]
+    status = item.get("seal_status", "无法判断")
     if status not in SEAL_STATES:
         raise ValueError(f"无效的盖章状态：{status}")
 
@@ -137,7 +137,9 @@ def render_attachment(item, directory, unit_name):
         f"<p class='text'>{text(part['text'])}</p>"
         for part in item.get("text_parts", [])
     )
-    text_status = item["text_status"]
+    text_status = item.get("text_status", "待识读")
+    if not parts and text_status == "全文已提取":
+        text_status = "识读覆盖待核"
     show_status = (
         not parts
         or any(marker in text_status for marker in TEXT_PROBLEM_MARKERS)
@@ -235,11 +237,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("record", type=Path)
     record_path = parser.parse_args().record.resolve()
-    record = json.loads(record_path.read_text(encoding="utf-8-sig"))
+    record = load(record_path)
     output = record_path.with_name("index.html")
     rendered = render_record(record, record_path.parent)
     # Keep existing CRLF intact when writing on Windows.
-    output.write_bytes(rendered.encode("utf-8"))
+    write_text(output, rendered)
     print(output)
 
 

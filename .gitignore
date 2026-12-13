@@ -2,3 +2,33 @@ __pycache__/
 *.py[cod]
 .DS_Store
 Thumbs.db
+
+# Local test and acceptance materials
+/tests/
+/test-results/
+/playwright-report/
+/.pytest_cache/
+*验收*/
+*实测*/
+*复测*/
+
+# Local archives, downloaded evidence and generated records
+attachments/
+source/
+record.json
+verification.json
+latest-attempt.json
+resume-files.json
+portal-attempt.json
+portal-check.json
+名录.json
+index.html
+*.pdf
+*.doc
+*.docx
+*.xls
+*.xlsx
+*.zip
+*.png
+*.jpg
+*.jpeg
