@@ -2,7 +2,7 @@ async () => {
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const clean = node => node?.textContent.trim() ?? "";
   const form = document.querySelector("form.ivu-form");
-  const task = [...form.querySelectorAll("input")].map(input => input.value)
+  const task = [...(form?.querySelectorAll("input") ?? [])].map(input => input.value)
     .find(value => /年度.*评价/.test(value));
   if (!task || ![...form.querySelectorAll(".ivu-tag-text")].some(tag => clean(tag) === "基层单位")) {
     throw Error("请先在单位评价复核查询基层单位，并确认评价年度");
@@ -34,14 +34,21 @@ async () => {
   }
   const required = ["单位代码", "单位名称", "单位类型", "上报日期", "操作"];
   const headers = [...document.querySelectorAll(".vxe-table--header-wrapper .vxe-header--row")];
-  const candidates = headers.map(header => [...header.cells].map(clean));
+  const candidates = headers.map(header => {
+    const columns = [...header.cells].map(clean);
+    while (columns.at(-1) === "") columns.pop();
+    return columns;
+  });
   for (const columns of [...candidates]) {
     if (columns.slice(0, 4).join("|") === "|序号||序号") candidates.push(columns.slice(2));
   }
   const matches = candidates.filter(columns => required.every(name => columns.indexOf(name) >= 0
     && columns.indexOf(name) === columns.lastIndexOf(name)) && (!total || mainRows().every(row =>
     row.cells.length === columns.length && clean(row.cells[columns.indexOf("单位代码")]) === row.getAttribute("rowid"))));
-  const unique = [...new Map(matches.map(columns => [JSON.stringify(columns), columns])).values()];
+  let unique = [...new Map(matches.map(columns => [JSON.stringify(columns), columns])).values()];
+  if (total === 0 && unique.length > 1) {
+    unique = unique.filter(columns => columns.slice(0, 4).join("|") !== "|序号||序号");
+  }
   if (unique.length !== 1) throw Error("无法将单位评价列头与正文对齐");
   const [columns] = unique;
   const codeIndex = columns.indexOf("单位代码");
@@ -59,8 +66,12 @@ async () => {
           || !/^(基层|基层单位)$/.test(clean(cells[typeIndex]))) {
         throw Error(`第 ${page} 页身份或筛选不一致`);
       }
-      const actions = [...cells[actionIndex].querySelectorAll(".button_text")].map(clean);
-      rows.push({page, code, name: clean(cells[nameIndex]), cells: cells.map(clean),
+      const fixed = [...document.querySelectorAll(".fixed-right--wrapper tr[rowid]")]
+        .find(node => node.getAttribute("rowid") === code);
+      const actions = [...(fixed ?? cells[actionIndex]).querySelectorAll(".button_text")].map(clean);
+      const values = cells.map(clean);
+      values[actionIndex] = actions.join("／");
+      rows.push({page, code, name: clean(cells[nameIndex]), cells: values,
         eligible: actions.includes("更多"), has_detail: actions.includes("查看明细")});
     }
     if (page === pages) break;

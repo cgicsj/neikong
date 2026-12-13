@@ -12,7 +12,11 @@ from urllib.parse import quote
 SEAL_STATES = {"有可辨识印章", "有章但单位待复核", "未见印章", "无法判断"}
 CONFIRMED_DOWNLOADS = {"已下载", "已下载并与清单核对"}
 TEXT_PROBLEM_MARKERS = ("失败", "无法", "不完整", "缺页", "未完成", "未读完", "异常", "待补")
-SEAL_DESIGNATIONS = ("公章", "印章", "财务专用章", "合同专用章", "发票专用章")
+SEAL_DESIGNATIONS = (
+    "公章", "印章", "行政公章", "行政专用章", "业务专用章",
+    "财务专用章", "报账专用章", "合同专用章", "发票专用章",
+    "办公室", "财务室", "财务处", "财务科",
+)
 SEAL_SUFFIXES = {"", *SEAL_DESIGNATIONS, *(f"({word})" for word in SEAL_DESIGNATIONS)}
 CSS = """
 * { box-sizing: border-box; }
@@ -74,8 +78,9 @@ def original_link(directory, raw_path):
     if (len(path.parts) < 2 or path.parts[0] != "attachments"
             or ".." in path.parts or "\\" in raw_path or ":" in raw_path):
         raise ValueError(f"附件须在 attachments/ 目录内：{raw_path}")
+    attachments_root = (directory / "attachments").resolve()
     original = directory.joinpath(*path.parts).resolve()
-    if (not original.is_relative_to(directory / "attachments")
+    if (not original.is_relative_to(attachments_root)
             or not original.is_file() or original.stat().st_size == 0):
         raise ValueError(f"附件不存在、为空或超出归档目录：{raw_path}")
     return quote(path.as_posix(), safe="/")
@@ -87,8 +92,8 @@ def normalize_unit_name(name):
 
 def compare_seal(seal, unit_name):
     name = normalize_unit_name(seal.get("organization") or "")
-    # Older records separate the circular and center text with a slash.
-    inscription = normalize_unit_name(seal.get("inscription") or "").replace("/", "")
+    # Older records separate circular and center text with slashes or star glyphs.
+    inscription = re.sub(r"[/★☆*]+", "", normalize_unit_name(seal.get("inscription") or ""))
     reported = normalize_unit_name(unit_name)
     if not reported or name in {"", "待复核", "无法判断", "不明", "未识别"}:
         return "无法判断"
@@ -97,7 +102,8 @@ def compare_seal(seal, unit_name):
     suffix = re.sub(r"(?:\([0-9]+\)|\[[0-9]+\]|[0-9]+)$", "", inscription[len(name):])
     if suffix not in SEAL_SUFFIXES:
         return "无法判断"
-    return "一致" if name in {reported, reported.removesuffix("(本级)")} else "不一致"
+    accepted = {reported, reported.removesuffix("(本级)"), reported.removesuffix("(汇总)")}
+    return "一致" if name in accepted else "不一致"
 
 
 def render_seal_summary(item, unit_name):

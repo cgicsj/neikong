@@ -96,10 +96,9 @@ def seal_html(item, unit_name, location, issues):
             issues.append(f"{location} / {item['name']}：盖章单位待复核")
         else:
             organizations.append(name)
-            match = normalized_name(name) in {target, target.removesuffix("(本级)")}
+            accepted = {target, target.removesuffix("(本级)"), target.removesuffix("(汇总)")}
+            match = normalized_name(name) in accepted
             matches.append("一致" if match else "不一致")
-            if not match:
-                issues.append(f"{location} / {item['name']}：盖章单位与填报单位不一致（{name}）")
     if not names:
         organizations.append("—" if status == "未见印章" else "无法判断")
         matches.append("不适用" if status == "未见印章" else "无法判断")
@@ -113,9 +112,10 @@ def attachment_html(item, folder, unit_name, location, issues):
     raw_path = item.get("path", "")
     if raw_path:
         relative = PurePosixPath(raw_path)
+        attachments_root = (folder / "attachments").resolve()
         original = folder.joinpath(*relative.parts).resolve()
         if (relative.parts[:1] != ("attachments",) or ".." in relative.parts or "\\" in raw_path
-                or ":" in raw_path or not original.is_relative_to(folder / "attachments")
+                or ":" in raw_path or not original.is_relative_to(attachments_root)
                 or not original.is_file() or not original.stat().st_size):
             issues.append(f"{location} / {item['name']}：原件路径无效或文件为空")
         else:
@@ -402,7 +402,7 @@ def build_batch(root):
     eligible = [row for row in manifest["rows"] if row["eligible"]]
     for row in eligible:
         code = row["code"]
-        if Path(code).name != code or not code.isalnum():
+        if Path(code).name != code or not re.fullmatch(r"[A-Za-z0-9_-]+", code):
             raise ValueError(f"无法安全建立单位目录：{code}")
         folder = root / code
         if (folder / "record.json").is_file():

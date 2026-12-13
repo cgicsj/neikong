@@ -169,7 +169,7 @@ def verify(directory):
             if len(expected_files) != len(actual_files):
                 issues.append(f"{location}：网页有 {len(expected_files)} 份附件，归档有 {len(actual_files)} 份")
             for position, (before, after) in enumerate(zip(expected_files, actual_files), 1):
-                file_location = f"{location} / 附件 {position} / {before['name']}"
+                file_location = f"{location} / 附件 {position} / {before.get('name', '未命名')}"
                 original = verify_attachment(before, after, directory, record["unit_name"],
                                              file_location, issues)
                 if original is not None:
@@ -177,9 +177,11 @@ def verify(directory):
                         issues.append(f"{file_location}：与其他附件登记共用同一原件路径")
                     linked.add(original)
 
-    for file in sorted((directory / "attachments").rglob("*")):
-        if file.is_file() and file.resolve() not in linked:
-            issues.append(f"{file.relative_to(directory)}：附件原件没有与网页登记对应")
+    attachments_dir = directory / "attachments"
+    if attachments_dir.is_dir():
+        for file in sorted(attachments_dir.rglob("*")):
+            if file.is_file() and file.resolve() not in linked:
+                issues.append(f"{file.relative_to(directory)}：附件原件没有与网页登记对应")
 
     try:
         expected_html = render_record(record, directory).replace("\r\n", "\n").replace("\r", "\n")

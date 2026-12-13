@@ -24,7 +24,13 @@
 
 当前页面 DOM 与已验证选择器匹配时，可使用 `scripts/evaluation_list.js` 获取名录，并使用 `scripts/evaluation_detail.js` 通过可见界面采集三部分。脚本只在评分页逐题打开附件清单和下载单件附件，不应在列表页调用任何批量下载操作。通用 Agent 也可按同一范围通过可见界面采集。
 
-在已登录的 BrowserSkill 会话中运行名录函数，把返回的 `value` 原样保存到 `source/名录.json`。返回列表并运行：
+在已登录且由 BrowserSkill 控制的「单位评价复核」查询页筛选「基层单位」并查询后，运行以下命令保存名录：
+
+```text
+python -X utf8 scripts/collect_browser.py "批次目录" --session "浏览器会话编号" --list
+```
+
+保持同一查询范围，使用已生成的 `source/名录.json` 采集明细与逐题附件：
 
 ```text
 python -X utf8 scripts/collect_browser.py "批次目录" --session "浏览器会话编号" --downloads "浏览器实际下载目录"

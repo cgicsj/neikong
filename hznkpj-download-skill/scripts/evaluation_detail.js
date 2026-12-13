@@ -136,7 +136,10 @@ async ({row, task, attachment = null, offset = 0, stage = "items"}) => {
 
   function attachmentState(dialog, evidence) {
     if (!dialog) return null;
-    const containsEvidence = clean(dialog).replace(/\s+/g, "").includes(evidence.replace(/\s+/g, ""));
+    const expectedEvidence = (evidence ?? "").replace(/\s+/g, "");
+    const containsEvidence = expectedEvidence
+      ? clean(dialog).replace(/\s+/g, "").includes(expectedEvidence)
+      : clean(dialog).includes("上传附件");
     const rows = shown(".ivu-table-row", dialog);
     const active = shown(".ivu-page-item-active", dialog);
     const page = active.length ? Number(clean(active[0])) : 1;

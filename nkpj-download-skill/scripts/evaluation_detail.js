@@ -29,7 +29,7 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
   const basicSelector = ".ivu-collapse-item";
   const header = () => shown(".content_top").find(node =>
     [...node.querySelectorAll(".progress-span")].some(tab => clean(tab) === "评价指标打分"));
-  const modal = () => shown(".ivu-modal");
+  const modal = () => shown(".ivu-modal").filter(node => getComputedStyle(node).visibility !== "hidden");
   let opened = false;
   async function closeDetails() {
     if (modal().length) {
@@ -78,7 +78,8 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
     }
     for (const block of blocks) {
       if (!groupItems(block).length) {
-        one(shown(".wrapNode .arrow", block), "展开" + groupTitle(block)).click();
+        const toggle = shown(".wrapNode .arrow", block);
+        one(toggle.length ? toggle : shown(".wrapNode .title", block), "展开" + groupTitle(block)).click();
         await wait(() => groupItems(block).length, groupTitle(block) + "子项目");
       }
     }
@@ -124,6 +125,10 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
     const scoreWithUnit = /^\d+(?:\.\d+)?\s*分$/;
     if (choices.length) {
       const scoreOptions = choices.filter(answer => scoreWithUnit.test(answer.label));
+      const selected = choices.filter(answer => answer.selected);
+      if (scoreOptions.length && selected.length === 1 && selected[0].label === "不适用") {
+        return {kind: "applicability", applicability: "不适用"};
+      }
       return scoreOptions.length ? {answers: scoreOptions.filter(answer => answer.selected)} : {kind: "unclassified"};
     }
     const valueFields = inputs.map(input => {
@@ -148,7 +153,7 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
       const started = Date.now();
       let previous = null;
       let stable = 0;
-      while (Date.now() - started < 16000) {
+      while (Date.now() - started < 45000) {
         dialog ??= modal().find(m => clean(m).includes("上传附件")
           && !m.classList.contains("ease-enter-active") && !m.classList.contains("ease-leave-active"));
         const rows = dialog ? shown(".ivu-table-row", dialog) : [];
@@ -162,7 +167,7 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
             ? JSON.stringify(rows.map(clean)) : empty && page === 1 ? "empty" : null);
         if (signature && signature !== previousPage) {
           stable = signature === previous ? stable + 1 : 1;
-          if (stable >= 5 && (signature !== "empty" || Date.now() - started >= 1500)) {
+          if (stable >= 2 && (signature !== "empty" || Date.now() - started >= 1200)) {
             return {rows, signature};
           }
         } else {
@@ -179,13 +184,16 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
       for (let page = 1; ; page++) {
         const {rows, signature} = await readPage(page, previousPage);
         for (const line of rows) {
-          const name = clean(line.cells[1]);
-          const metadata = [...line.cells].slice(2).map(clean);
+          const name = clean(line.cells?.[1]);
+          const metadata = [...(line.cells ?? [])].slice(2).map(clean);
           const buttons = shown("button", line).filter(b => clean(b) === "下载" && !b.disabled);
           if (buttons.length !== 1) result.issues.push(`${question} / ${name}：下载入口不可用或不唯一`);
           const entry = {name, page, metadata};
           if (requested && entries.length === requested.index) {
-            if (JSON.stringify(entry) !== JSON.stringify(requested.entry)) throw Error("附件清单与待下载条目不一致");
+            if (entry.name !== requested.entry.name || entry.page !== requested.entry.page
+                || JSON.stringify(entry.metadata) !== JSON.stringify(requested.entry.metadata)) {
+              throw Error("附件清单与待下载条目不一致");
+            }
             one(buttons, "单件附件下载").click();
             return {requested: true};
           }
@@ -202,8 +210,9 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
       }
       return entries;
     } finally {
-      if (dialog) {
-        one(shown("button", dialog).filter(b => clean(b) === "确定"), "关闭附件清单").click();
+      const openDialog = dialog ?? modal().find(m => clean(m).includes("上传附件"));
+      if (openDialog) {
+        one(shown("button", openDialog).filter(b => clean(b) === "确定"), "关闭附件清单").click();
         await wait(() => !modal().length, "关闭附件清单");
       }
     }
@@ -362,7 +371,7 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
     result.issues.push(error.message);
   } finally {
     try {
-      if (opened && (stage === "supplementary" || result.issues.length && result.items.length === 0)) await closeDetails();
+      if (opened && result.issues.length && result.items.length === 0) await closeDetails();
     } catch (error) {
       result.issues.push(error.message);
     }

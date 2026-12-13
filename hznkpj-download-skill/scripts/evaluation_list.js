@@ -27,7 +27,10 @@ async () => {
   const matches = candidates.filter(columns => required.every(name => columns.indexOf(name) >= 0
     && columns.indexOf(name) === columns.lastIndexOf(name)) && mainRows().every(row =>
     row.cells.length === columns.length && clean(row.cells[columns.indexOf("单位代码")]) === row.getAttribute("rowid")));
-  const unique = [...new Map(matches.map(columns => [JSON.stringify(columns), columns])).values()];
+  let unique = [...new Map(matches.map(columns => [JSON.stringify(columns), columns])).values()];
+  if (!mainRows().length && unique.length > 1) {
+    unique = unique.filter(columns => columns.slice(0, 4).join("|") !== "|序号||序号");
+  }
   if (unique.length !== 1) throw Error("无法将单位评价列头与正文对齐");
   const [columns] = unique;
   const codeIndex = columns.indexOf("单位代码");

@@ -19,7 +19,8 @@ class Browser:
         self.context = None
 
     def request(self, *args, timeout=100):
-        call = subprocess.run(["bsk", *args, "--session", self.session, "--json"],
+        bsk_bin = shutil.which("bsk") or "bsk"
+        call = subprocess.run([bsk_bin, *args, "--session", self.session, "--json"],
                               capture_output=True, encoding="utf-8", timeout=timeout)
         try:
             reply = json.loads(call.stdout)
@@ -91,6 +92,8 @@ def digest(path):
 
 
 def archive_download(item, destination, downloads, before, index):
+    clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", item["name"]).rstrip(" .")
+    expected_names = {item["name"], clean_name}
     previous = None
     for _ in range(60):
         current = files_in(downloads)
@@ -99,9 +102,9 @@ def archive_download(item, destination, downloads, before, index):
         for path, signature in current.items():
             if before.get(path) == signature:
                 continue
-            if path.name == item["name"]:
+            if path.name in expected_names:
                 exact.append(path)
-            elif download_name(path) == item["name"]:
+            elif download_name(path) in expected_names:
                 renamed.append(path)
         candidates = exact + renamed
         if len(candidates) > 1:
@@ -119,16 +122,18 @@ def archive_download(item, destination, downloads, before, index):
         raise RuntimeError("未确认本次单件下载，须核对浏览器下载记录")
     attachment_dir = destination / "attachments"
     attachment_dir.mkdir(exist_ok=True)
-    clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", item["name"]).rstrip(" .")
     filename = Path(clean_name)
     checksum = digest(source)
     target = attachment_dir / f"{index:03d}-{filename.stem[:95]}-{checksum[:12]}{filename.suffix}"
     if not target.exists():
         temporary = target.with_suffix(".tmp")
-        shutil.copyfile(source, temporary)
-        if digest(temporary) != checksum:
-            raise RuntimeError("附件复制后哈希不一致")
-        temporary.replace(target)
+        try:
+            shutil.copyfile(source, temporary)
+            if digest(temporary) != checksum:
+                raise RuntimeError("附件复制后哈希不一致")
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
     if digest(target) != checksum:
         raise RuntimeError("本地已有附件与本次下载哈希不一致")
     item.update(path=target.relative_to(destination).as_posix(), sha256=checksum,
@@ -200,7 +205,7 @@ def run(batch, session, downloads, limit=None, verify=False, unit=None):
     attempted = 0
     for row in rows:
         code = row["code"]
-        if not code.isalnum():
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", code):
             raise ValueError("单位代码不适合作为本地目录名")
         folder = batch / code
         output = folder / "record.json"
