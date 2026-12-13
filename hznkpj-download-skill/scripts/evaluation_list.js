@@ -9,29 +9,11 @@ async () => {
   }
   const pager = document.querySelector(".ivu-page");
   const number = node => Number(clean(node).match(/\d+/)?.[0]);
-  const total = number(pager?.querySelector(".ivu-page-total"));
-  const pageNumber = () => number(pager.querySelector(".ivu-page-item-active"));
+  const totalRows = () => number(pager?.querySelector(".ivu-page-total"));
+  const pageNumber = () => number(pager?.querySelector(".ivu-page-item-active"));
   const mainRows = () => [...document.querySelectorAll(".body--wrapper tr[rowid]")];
   const firstCode = () => mainRows()[0]?.getAttribute("rowid");
-  const pageSize = () => number(pager.querySelector(".ivu-select-selected-value"));
-  const ready = async (page, previous) => {
-    for (let retry = 0; retry < 60; retry++) {
-      if (pageNumber() === page && (total === 0 || (firstCode() && firstCode() !== previous))
-          && mainRows().length === Math.min(pageSize(), total - (page - 1) * pageSize())) return;
-      await pause(150);
-    }
-    throw Error(`第 ${page} 页未加载到预期行数。检查分页大小和虚拟滚动。`);
-  };
-  if (!Number.isInteger(total) || !pageSize()) throw Error("无法确认查询总数或每页条数");
-  if (pageNumber() !== 1) {
-    const first = [...pager.querySelectorAll(".ivu-page-item")].find(node => clean(node) === "1");
-    if (!first) throw Error("缺少第一页入口");
-    const previous = firstCode();
-    first.click();
-    await ready(1, previous);
-  } else {
-    await ready(1);
-  }
+  const pageSize = () => number(pager?.querySelector(".ivu-select-selected-value"));
   const required = ["单位代码", "单位名称", "单位类型", "上报日期", "操作"];
   const headers = [...document.querySelectorAll(".vxe-table--header-wrapper .vxe-header--row")];
   const candidates = headers.map(header => {
@@ -43,8 +25,8 @@ async () => {
     if (columns.slice(0, 4).join("|") === "|序号||序号") candidates.push(columns.slice(2));
   }
   const matches = candidates.filter(columns => required.every(name => columns.indexOf(name) >= 0
-    && columns.indexOf(name) === columns.lastIndexOf(name)) && (!total || mainRows().every(row =>
-    row.cells.length === columns.length && clean(row.cells[columns.indexOf("单位代码")]) === row.getAttribute("rowid"))));
+    && columns.indexOf(name) === columns.lastIndexOf(name)) && mainRows().every(row =>
+    row.cells.length === columns.length && clean(row.cells[columns.indexOf("单位代码")]) === row.getAttribute("rowid")));
   const unique = [...new Map(matches.map(columns => [JSON.stringify(columns), columns])).values()];
   if (unique.length !== 1) throw Error("无法将单位评价列头与正文对齐");
   const [columns] = unique;
@@ -52,6 +34,37 @@ async () => {
   const nameIndex = columns.indexOf("单位名称");
   const typeIndex = columns.indexOf("单位类型");
   const actionIndex = columns.indexOf("操作");
+  const matchesType = row => /^(汇总|汇总部门)$/.test(clean(row.cells[typeIndex]));
+  const ready = async (page, previous, expectedTotal) => {
+    let stable = null;
+    for (let retry = 0; retry < 70; retry++) {
+      const total = totalRows();
+      const size = pageSize();
+      const rows = mainRows();
+      const key = Number.isInteger(total) && size && (expectedTotal === undefined || total === expectedTotal)
+        && (pageNumber() === page || total === 0 && page === 1)
+        && (total === 0 || (firstCode() && firstCode() !== previous))
+        && rows.length === Math.min(size, total - (page - 1) * size)
+        && rows.every(matchesType) ? [total, size, ...rows.map(r => r.getAttribute("rowid"))].join(",") : null;
+      if (key && key === stable) return total;
+      stable = key;
+      await pause(200);
+    }
+    throw Error(`第 ${page} 页未确认汇总部门筛选结果或预期行数`);
+  };
+  let previous;
+  if (mainRows().some(row => !matchesType(row))) {
+    const buttons = [...form.querySelectorAll("button")]
+      .filter(node => clean(node) === "查询" && !node.disabled && node.getClientRects().length);
+    if (buttons.length !== 1) throw Error("查询结果仍混有其他单位类型，未找到唯一查询按钮");
+    buttons[0].click();
+  } else if (pageNumber() !== 1 && totalRows() !== 0) {
+    const first = [...pager.querySelectorAll(".ivu-page-item")].find(node => clean(node) === "1");
+    if (!first) throw Error("缺少第一页入口");
+    previous = firstCode();
+    first.click();
+  }
+  const total = await ready(1, previous);
 
   const rows = [];
   const pages = Math.max(1, Math.ceil(total / pageSize()));
@@ -60,7 +73,7 @@ async () => {
       const cells = [...row.cells];
       const code = row.getAttribute("rowid");
       if (cells.length !== columns.length || clean(cells[codeIndex]) !== code
-          || !/^(汇总|汇总部门)$/.test(clean(cells[typeIndex]))) {
+          || !matchesType(row)) {
         throw Error(`第 ${page} 页身份或筛选不一致`);
       }
       const fixed = [...document.querySelectorAll(".fixed-right--wrapper tr[rowid]")]
@@ -76,7 +89,7 @@ async () => {
     if (!next) throw Error(`第 ${page} 页缺少下一页`);
     const previous = firstCode();
     next.click();
-    await ready(page + 1, previous);
+    await ready(page + 1, previous, total);
   }
   if (rows.length !== total || new Set(rows.map(row => row.code)).size !== total) {
     throw Error("逐页名录有缺失或重复");

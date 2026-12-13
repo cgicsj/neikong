@@ -161,6 +161,34 @@ def complete_project(item, folder):
     return True
 
 
+def wait_attachment(step, page, previous=None, closing=False):
+    deadline = time.monotonic() + 20
+    stable = None
+    stable_since = None
+    while time.monotonic() < deadline:
+        state = step("read").get("attachment_state")
+        if closing and state is None:
+            return None
+        if not closing and state:
+            if not state["containsEvidence"]:
+                raise ValueError("弹窗材料标题与当前题目不一致")
+            entries = state["entries"]
+            empty = state["empty"] and page == 1 and not entries
+            if state["page"] == page and not state["busy"] and (empty or entries and all(a["name"] for a in entries)):
+                signature = ([(entry["name"], entry["metadata"]) for entry in entries], empty)
+                now = time.monotonic()
+                if signature != previous:
+                    if signature != stable:
+                        stable, stable_since = signature, now
+                    elif now - stable_since >= (1.5 if empty else 0.6):
+                        return state, signature
+                    time.sleep(0.25)
+                    continue
+        stable = None
+        time.sleep(0.25)
+    raise ValueError("附件弹窗未关闭" if closing else f"附件清单第 {page} 页加载未确认")
+
+
 def run(batch, session, downloads, limit=None, verify=False, unit=None):
     manifest = load_manifest(batch)
     browser = Browser(session)
@@ -266,39 +294,65 @@ def run(batch, session, downloads, limit=None, verify=False, unit=None):
                     if field.get("kind") != "attachment":
                         continue
                     upload_index += 1
-                    matching = []
+                    expected_names = field.pop("expected_names", [])
+                    prior_files = []
                     for fields in prior_fields:
-                        if field_index >= len(fields):
-                            continue
-                        previous = fields[field_index]
-                        old_files = previous.get("attachments", [])
-                        if (field["list_confirmed"] and previous.get("list_confirmed") is True
-                                and previous.get("evidence") == field.get("evidence")
-                                and [a["name"] for a in old_files] == [a["name"] for a in field["attachments"]]
-                                and all(fields[i].get("label") == item["fields"][i].get("label")
-                                        for i in range(field_index + 1))):
-                            matching.append(old_files)
-                    for index, entry in enumerate(field["attachments"]):
-                        file_offset += 1
-                        if verify:
-                            continue
-                        candidates = [files[index] for files in matching if reusable_file(folder, files[index])]
-                        reuse = next((attachment for attachment in candidates
-                                      if entry["metadata"] and attachment.get("metadata") == entry["metadata"]), None)
-                        if reuse:
-                            field["attachments"][index] = {**reuse, **entry}
-                            continue
-                        before = files_in(downloads)
-                        requested = stage("items", offset=offset, file={"field": upload_index, "index": index, "entry": entry})
-                        if not requested.get("download_requested"):
-                            raise RuntimeError("未确认单件下载操作：" + "；".join(requested["issues"]))
-                        archive_download(entry, folder, downloads, before, file_offset)
-                        reuse = next((attachment for attachment in candidates
-                                      if attachment["sha256"].lower() == entry["sha256"]), None)
-                        if reuse:
-                            field["attachments"][index] = {**entry, **reuse, "metadata": entry["metadata"],
-                                                           "page": entry["page"], "size": entry["size"]}
-                        checkpoint()
+                        if field_index < len(fields):
+                            previous = fields[field_index]
+                            if previous.get("evidence") == field.get("evidence"):
+                                prior_files.append(previous.get("attachments", []))
+
+                    def step(action, **params):
+                        result = stage("attachment", attachment={
+                            "action": action, "field": upload_index, "project": item["title"],
+                            "evidence": field["evidence"], **params,
+                        })
+                        if result["issues"] and not result.get("download_requested"):
+                            raise ValueError(f"{item['title']} / {field['evidence']}：" + "；".join(result["issues"]))
+                        return result
+
+                    step("open")
+                    page = 1
+                    previous_page = None
+                    while True:
+                        view, signature = wait_attachment(step, page, previous_page)
+                        for index, entry in enumerate(view["entries"]):
+                            entry_offset = len(field["attachments"])
+                            field["attachments"].append(entry)
+                            file_offset += 1
+                            if verify:
+                                continue
+                            reusable = next((files[entry_offset] for files in prior_files
+                                             if entry_offset < len(files)
+                                             and all(files[entry_offset].get(key) == entry[key]
+                                                     for key in ("name", "page", "metadata"))
+                                             and reusable_file(folder, files[entry_offset])), None)
+                            if reusable:
+                                field["attachments"][-1] = {**reusable, **entry}
+                                continue
+                            before = files_in(downloads)
+                            requested = step("download", page=page, index=index, entry=entry)
+                            if requested.get("download_requested") is not True:
+                                raise RuntimeError("未确认单件下载操作")
+                            try:
+                                archive_download(entry, folder, downloads, before, file_offset)
+                            except RuntimeError as error:
+                                raise RuntimeError(f"{item['title']} / {field['evidence']} / {entry['name']}：{error}") from error
+                            checkpoint()
+                            if requested["issues"]:
+                                raise ValueError("原件已下载，但页面状态待核实：" + "；".join(requested["issues"]))
+                        if not view["next"]:
+                            break
+                        step("next", page=page)
+                        previous_page = signature
+                        page += 1
+                    actual_names = [entry["name"] for entry in field["attachments"]]
+                    if expected_names and sorted(expected_names) != sorted(actual_names):
+                        record["issues"].append(f"{item['title']} / {field['evidence']}：题面附件列表与弹窗不一致")
+                    field["list_confirmed"] = True
+                    step("close")
+                    wait_attachment(step, page, closing=True)
+                    checkpoint()
                 checkpoint()
                 offset += 1
                 if offset >= record["expected_items"]:

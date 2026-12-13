@@ -1,4 +1,4 @@
-async ({row, task, file = null, offset = 0, stage = "items"}) => {
+async ({row, task, attachment = null, offset = 0, stage = "items"}) => {
   const clean = node => node?.innerText?.trim() ?? "";
   const visible = node => node.getClientRects().length > 0 && node.getBoundingClientRect().height > 0;
   const shown = (selector, root = document) => [...root.querySelectorAll(selector)].filter(visible);
@@ -29,11 +29,14 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
   const basicSelector = ".ivu-collapse-item";
   const header = () => shown(".content_top").find(node =>
     [...node.querySelectorAll(".progress-span")].some(tab => clean(tab) === "评价指标打分"));
-  const modal = () => shown(".ivu-modal");
+  const modal = () => shown(".ivu-modal").filter(node => getComputedStyle(node).visibility !== "hidden");
+  const attachmentDialog = () => modal().find(node => clean(node).includes("上传附件"));
   let opened = false;
   async function closeDetails() {
     if (modal().length) {
-      one(shown("button", one(modal(), "附件弹窗")).filter(b => clean(b) === "确定"), "附件清单关闭").click();
+      const dialog = one(modal(), "附件弹窗");
+      if (dialog !== attachmentDialog()) throw Error("发现未识别的弹窗，保留现场");
+      one(shown("button", dialog).filter(b => clean(b) === "确定"), "附件清单关闭").click();
     }
     await wait(() => !modal().length, "关闭附件清单");
     const container = header();
@@ -131,77 +134,73 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
   const nameOf = node => node.getAttribute("title") || clean(node);
   const busySelector = '.ivu-spin, .ivu-spin-fix, .ivu-table-loading, [aria-busy="true"]';
 
-  async function collectUploads(button, expected, question, requested) {
-    if (modal().length) throw Error("上一处弹窗尚未关闭");
-    button.click();
-    let dialog;
-    async function readPage(page, previousPage) {
-      const started = Date.now();
-      let previous = null;
-      let stable = 0;
-      while (Date.now() - started < 16000) {
-        dialog ??= modal().find(m => clean(m).includes("上传附件")
-          && !m.classList.contains("ease-enter-active") && !m.classList.contains("ease-leave-active"));
-        const rows = dialog ? shown(".ivu-table-row", dialog) : [];
-        const active = dialog ? shown(".ivu-page-item-active", dialog) : [];
-        const current = active.length ? Number(clean(active[0])) : 1;
-        const names = rows.map(line => clean(line.cells?.[1]));
-        const empty = dialog && shown(".ivu-table-tip, .ivu-table-empty", dialog)
-          .some(node => /暂无|无数据|没有数据/.test(clean(node)));
-        const signature = dialog && current === page && !dialog.matches(busySelector)
-          && !shown(busySelector, dialog).length && (names.length && names.every(Boolean)
-            ? JSON.stringify(rows.map(clean)) : empty && page === 1 ? "empty" : null);
-        if (signature && signature !== previousPage) {
-          stable = signature === previous ? stable + 1 : 1;
-          if (stable >= 5 && (signature !== "empty" || Date.now() - started >= 1500)) {
-            return {rows, signature};
-          }
-        } else {
-          stable = 0;
-        }
-        previous = signature;
-        await new Promise(resolve => setTimeout(resolve, 200));
-      }
-      throw Error("附件清单明细加载未确认");
+  function attachmentState(dialog, evidence) {
+    if (!dialog) return null;
+    const containsEvidence = clean(dialog).replace(/\s+/g, "").includes(evidence.replace(/\s+/g, ""));
+    const rows = shown(".ivu-table-row", dialog);
+    const active = shown(".ivu-page-item-active", dialog);
+    const page = active.length ? Number(clean(active[0])) : 1;
+    const empty = shown(".ivu-table-tip, .ivu-table-empty", dialog)
+      .some(node => /暂无|无数据|没有数据/.test(clean(node)));
+    const busy = [dialog, ...shown(busySelector, dialog)].some(node =>
+      node.matches(busySelector) && getComputedStyle(node).visibility !== "hidden");
+    const next = shown(".ivu-page-next:not(.ivu-page-disabled)", dialog);
+    const entries = rows.map(line => ({
+      name: clean(line.cells?.[1]), page, metadata: [...line.cells].slice(2).map(clean),
+    }));
+    return {containsEvidence, busy, empty, page, entries, next: next.length === 1};
+  }
+
+  function attachmentStep(request) {
+    if (!header() || !clean(header()).includes(row.name) || clean(current()?.querySelector(".title")) !== request.project) {
+      throw Error("逐题附件的明细主体或评价项目未确认");
     }
-    try {
-      const entries = [];
-      let previousPage = null;
-      for (let page = 1; ; page++) {
-        const {rows, signature} = await readPage(page, previousPage);
-        for (const line of rows) {
-          const name = clean(line.cells[1]);
-          const metadata = [...line.cells].slice(2).map(clean);
-          const buttons = shown("button", line).filter(b => clean(b) === "下载" && !b.disabled);
-          if (buttons.length !== 1) result.issues.push(`${question} / ${name}：下载入口不可用或不唯一`);
-          const entry = {name, page, metadata};
-          if (requested && entries.length === requested.index) {
-            if (JSON.stringify(entry) !== JSON.stringify(requested.entry)) throw Error("附件清单与待下载条目不一致");
-            one(buttons, "单件附件下载").click();
-            return {requested: true};
-          }
-          entries.push(entry);
-        }
-        const next = shown(".ivu-page-next", dialog);
-        if (!next.length || next[0].classList.contains("ivu-page-disabled")) break;
-        previousPage = signature;
-        one(next, "附件下一页").click();
+    const dialog = attachmentDialog();
+    if (request.action === "open") {
+      if (modal().length) throw Error("上一处弹窗尚未关闭");
+      const blocks = shown(".question-content-class.file-upload-question", topicRoot() ?? document);
+      const block = blocks[request.field];
+      if (!block || indicatorText(block.parentElement.querySelector(":scope > .html-control")) !== request.evidence) {
+        throw Error("待打开的附件题目不匹配");
       }
-      if (requested) throw Error("未找到待下载的附件条目");
-      if (expected.length && JSON.stringify([...expected].sort()) !== JSON.stringify(entries.map(f => f.name).sort())) {
-        result.issues.push(`${question}：题面附件列表与弹窗不一致`);
+      one(shown(".uploadWrapBtn", block).filter(n => clean(n) === "查看附件"), "逐题查看附件").click();
+      return;
+    }
+    const state = attachmentState(dialog, request.evidence);
+    if (request.action === "read") {
+      result.attachment_state = state;
+      return;
+    }
+    if (!state || !state.containsEvidence) throw Error("弹窗材料标题与当前题目不一致");
+    if (request.action === "close") {
+      one(shown("button", dialog).filter(b => clean(b) === "确定"), "关闭附件清单").click();
+      return;
+    }
+    if (state.busy || state.page !== request.page) throw Error("等待的附件页尚未加载");
+    if (request.action === "next") {
+      one(shown(".ivu-page-next:not(.ivu-page-disabled)", dialog), "附件下一页").click();
+    } else if (request.action === "download") {
+      const entry = state.entries[request.index];
+      const expected = request.entry;
+      if (!entry || entry.name !== expected.name || entry.page !== expected.page
+          || JSON.stringify(entry.metadata) !== JSON.stringify(expected.metadata)) {
+        throw Error("附件清单与待下载条目不一致");
       }
-      return entries;
-    } finally {
-      if (dialog) {
-        one(shown("button", dialog).filter(b => clean(b) === "确定"), "关闭附件清单").click();
-        await wait(() => !modal().length, "关闭附件清单");
-      }
+      const line = shown(".ivu-table-row", dialog)[request.index];
+      const download = one(shown("button", line).filter(b => clean(b) === "下载" && !b.disabled), "单件附件下载");
+      result.download_requested = true;
+      download.click();
+    } else {
+      throw Error("不支持的附件动作");
     }
   }
 
   try {
-    if (stage === "close") {
+    if (stage === "attachment") {
+      if (attachment.action === "download") result.download_requested = false;
+      attachmentStep(attachment);
+      return result;
+    } else if (stage === "close") {
       await closeDetails();
       return result;
     } else if (stage === "open") {
@@ -280,7 +279,6 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
     result.indicator_plan = plan.map(({group, title}) => ({group, title}));
     const order = offset + 1;
     if (order <= result.expected_items) {
-      let uploadIndex = -1;
       const target = plan[offset];
       if (current() !== target.node) {
         const previous = topicRoot();
@@ -304,27 +302,9 @@ async ({row, task, file = null, offset = 0, stage = "items"}) => {
           continue;
         }
         if (block.classList.contains("file-upload-question")) {
-          uploadIndex++;
-          if (file && file.field !== uploadIndex) continue;
-          const label = "附件";
           const evidence = indicatorText(block.parentElement.querySelector(":scope > .html-control"));
-          const question = `${section.title} / 第${section.fields.filter(field => field.kind === "attachment").length + 1}处附件`;
-          const field = {kind: "attachment", label, evidence, attachments: [], list_confirmed: false};
-          const expected = shown(".fileName", block).map(nameOf);
-          const buttons = shown(".uploadWrapBtn", block).filter(n => clean(n) === "查看附件");
-          try {
-            const files = await collectUploads(one(buttons, "逐题查看附件"), expected, question, file);
-            if (file) {
-              result.download_requested = files.requested;
-              return result;
-            }
-            field.attachments = files;
-            field.list_confirmed = true;
-          } catch (error) {
-            if (file) throw error;
-            result.issues.push(`${question}：${error.message}`);
-          }
-          section.fields.push(field);
+          section.fields.push({kind: "attachment", label: "附件", evidence, attachments: [], list_confirmed: false,
+            expected_names: shown(".fileName", block).map(nameOf)});
         } else {
           const label = indicatorText(block.parentElement.querySelector(":scope > .html-control"));
           if (label) {
